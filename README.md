@@ -154,31 +154,57 @@ If you clone this repository to inspect, customize, or build the project yoursel
 
 ---
 
-### Building & Publishing from Source
+### Building & Publishing from Source (Fresh Clone Guide)
 
-#### Prerequisites
-* Windows 10 / 11 (x64)
-* [.NET 10 SDK](https://dotnet.microsoft.com/download) (or newer)
+#### 1. Prerequisites
+* **Windows 10 / 11 (x64)**
+* **[Git](https://git-scm.com/downloads)**
+* **[.NET 10 SDK](https://dotnet.microsoft.com/download)** (or newer)
+* *(Note: You do **not** need to install `agy-byom` manually — ModelHub automatically installs and configures it when you click **Connect Antigravity**.)*
 
-#### Build & Run Tests
+#### 2. Clone, Restore & Run Directly
 ```powershell
+# 1. Clone the repository
 git clone https://github.com/NikhilSaharan/UnlimitedAntigravity.git
 cd UnlimitedAntigravity
+
+# 2. Restore NuGet packages (downloads dependencies into local NuGet cache)
+dotnet restore
+
+# 3. Run the desktop app directly from source
+dotnet run --project src/ModelHub.App/ModelHub.App.csproj
+```
+
+#### 3. Build Release & Run Tests
+```powershell
 dotnet build src/ModelHub.App/ModelHub.App.csproj -c Release
 dotnet test
 ```
 
-#### Build Standalone Single-File EXE (Self-Contained)
-```powershell
-dotnet publish src/ModelHub.App/ModelHub.App.csproj `
-  -c Release `
-  -r win-x64 `
-  --self-contained true `
-  -p:PublishSingleFile=true `
-  -p:IncludeNativeLibrariesForSelfExtract=true `
-  -o artifacts/release/standalone
-```
-Output binary: `artifacts/release/standalone/ModelHub.exe` (self-contained — runs on any Windows x64 PC without installing .NET).
+#### 4. Create `ModelHub.exe` (Publish)
+
+* **Option A — Standalone Single-File EXE (Recommended for sharing / other PCs):**
+  Bundles everything into one `ModelHub.exe` (~85 MB) that runs on any Windows x64 PC without installing .NET:
+  ```powershell
+  dotnet publish src/ModelHub.App/ModelHub.App.csproj `
+    -c Release `
+    -r win-x64 `
+    --self-contained true `
+    -p:PublishSingleFile=true `
+    -p:IncludeNativeLibrariesForSelfExtract=true `
+    -o artifacts/release/standalone
+  ```
+  Output: `artifacts/release/standalone/ModelHub.exe`
+
+* **Option B — Lightweight Build (Requires .NET 10 Desktop Runtime on target PC):**
+  ```powershell
+  dotnet publish src/ModelHub.App/ModelHub.App.csproj `
+    -c Release `
+    -r win-x64 `
+    --self-contained false `
+    -o artifacts/release/win-x64
+  ```
+  Output: `artifacts/release/win-x64/ModelHub.exe` (+ supporting `.dll` files)
 
 ---
 
