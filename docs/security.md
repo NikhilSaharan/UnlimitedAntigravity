@@ -10,14 +10,15 @@
 - **Log & Error Redaction (`LoggingConfig`, `UpstreamErrorMapper`):** Redacts `sk-...`, `sk-or-...`, `xai-...`, `gsk_...`, `nvapi-...`, `hf_...`, `AIza...`, `csk-...`, JWTs (`eyJ...`), `Authorization: Bearer ...`, `x-goog-api-key: ...`, and URL query parameters (`?key=`, `?token=`, `?api_key=`) before any sink or error response is emitted.
 
 ## 3. Data Directory ACL & Single-Instance Hardening
-- **SID-Based Directory ACL (`ModelHubDbContext`):** Disables inherited permissions (`SetAccessRuleProtection(true, false)`) on `%LOCALAPPDATA%\ModelHub` and grants `FullControl` exclusively to `WindowsIdentity.GetCurrent().User` with `ContainerInherit | ObjectInherit`.
+- **SID-Based Directory ACL (`ModelHubDbContext`):** Disables inherited permissions (`SetAccessRuleProtection(true, false)`) on `%LOCALAPPDATA%\ModelHub`, grants `FullControl` exclusively to `WindowsIdentity.GetCurrent().User` with `ContainerInherit | ObjectInherit`, and re-reads/verifies the applied ACL. In default production mode (`dataPath == null` or `requireStrictAcl: true`), failing to enforce or verify strict user-only ACLs logs a security error and fails closed (`UnauthorizedAccessException`); explicit custom/test paths record `IsDirectoryAclHardened` and `DirectoryAclWarning` when degraded.
+- **WAL/SHM-Safe Corruption Recovery (`ModelHubDbContext`):** On `SQLITE_CORRUPT`/`SQLITE_NOTADB`, quarantines `.db`, `-wal`, and `-shm` files with collision-safe timestamps before initializing a clean vault.
 - **Single-Instance Mutex (`SingleInstanceGuard`):** Enforces one running desktop instance per Windows user via `Local\ModelHub.SingleInstance.<UserSID>` and activates the primary window on secondary launch.
 
 ## 4. Loopback Gateway & CLI Isolation
 - **Loopback Only:** Kestrel binds strictly to `127.0.0.1`.
 - **DNS Rebinding Protection:** Rejects non-loopback `Host` headers (`403 forbidden_host`).
 - **CORS & Origin Isolation:** Rejects all `Origin` headers on `/v1/*` (`403 forbidden_origin`). UI management routes (`/api/ui/*`) allow only exact same-origin loopback and require per-boot `X-ModelHub-Ui-Token` or Bearer authentication.
-- **Safe CLI Execution (`ProcessRunner`, `AgyByomBridge`):** Uses `ProcessStartInfo.ArgumentList` (no shell interpolation) and passes local API keys via transient environment variables (`--api-key-env MODELHUB_LOCAL_API_KEY`).
+- **Safe CLI & Verified Installer Execution (`ProcessRunner`, `AgyByomBridge`):** CLI commands execute via `ProcessStartInfo.ArgumentList` with timeout + process-tree termination on cancellation and pass local API keys via transient environment variables (`--api-key-env MODELHUB_LOCAL_API_KEY`). Automatic `agy-byom` installation downloads immutable tagged release archives over HTTPS, verifies exact SHA-256 checksums using `CryptographicOperations.FixedTimeEquals`, and enforces Zip-Slip path checks (no remote script `iex` execution).
 
 ## 5. NuGet Dependency Audit
 - Direct NuGet packages across `src/*.csproj`:

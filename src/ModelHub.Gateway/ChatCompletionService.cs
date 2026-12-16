@@ -14,6 +14,7 @@ using Microsoft.AspNetCore.Http;
 using ModelHub.Core;
 using ModelHub.Infrastructure;
 using ModelHub.Providers;
+using Serilog;
 
 namespace ModelHub.Gateway;
 
@@ -21,7 +22,7 @@ namespace ModelHub.Gateway;
 /// Handles OpenAI-compatible /v1/chat/completions routing, pre-TTFB failover,
 /// SSE streaming passthrough, and metadata-only request logging.
 /// </summary>
-public sealed class ChatCompletionService
+public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
 {
     public static readonly IReadOnlyList<string> VirtualRouterIds =
     [
@@ -40,6 +41,11 @@ public sealed class ChatCompletionService
     private readonly StickySessionManager _stickySessions;
     private readonly ThoughtSignatureCache? _thoughtSignatures;
     private readonly ConcurrentDictionary<string, ModelMetrics> _metrics = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _inFlightRefreshes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<Task, byte> _backgroundTasks = new();
+    private readonly SemaphoreSlim _refreshGate = new(2, 2);
+    private readonly CancellationTokenSource _shutdownCts = new();
+    private int _disposed;
 
     public ChatCompletionService(
         ModelHubDbContext db,
@@ -410,11 +416,7 @@ public sealed class ChatCompletionService
 
             case FailoverAction.MarkModelUnavailable:
                 _db.MarkModelUnavailable(candidate.Provider.Descriptor.Id, candidate.Model.ModelId);
-                if (_discovery is not null)
-                {
-                    var pid = candidate.Provider.Descriptor.Id;
-                    _ = Task.Run(() => _discovery.RefreshProviderAsync(pid, CancellationToken.None));
-                }
+                ScheduleBackgroundProviderRefresh(candidate.Provider.Descriptor.Id);
                 return decision;
 
             default:
@@ -850,6 +852,110 @@ public sealed class ChatCompletionService
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.ContentType = "text/event-stream; charset=utf-8";
         context.Response.Headers.CacheControl = "no-cache";
+    }
+
+    private void ScheduleBackgroundProviderRefresh(string providerId)
+    {
+        if (_discovery is null || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (!_inFlightRefreshes.TryAdd(providerId, 0))
+        {
+            return;
+        }
+
+        var token = _shutdownCts.Token;
+        if (token.IsCancellationRequested)
+        {
+            _inFlightRefreshes.TryRemove(providerId, out _);
+            return;
+        }
+
+        var task = Task.Run(async () =>
+        {
+            var acquired = false;
+            try
+            {
+                await _refreshGate.WaitAsync(token).ConfigureAwait(false);
+                acquired = true;
+                await _discovery.RefreshProviderAsync(providerId, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Log.Warning(ex, "Background provider refresh failed for {ProviderId}", providerId);
+            }
+            finally
+            {
+                if (acquired)
+                {
+                    _refreshGate.Release();
+                }
+                _inFlightRefreshes.TryRemove(providerId, out _);
+            }
+        }, CancellationToken.None);
+
+        _backgroundTasks.TryAdd(task, 0);
+        _ = task.ContinueWith(
+            t => _backgroundTasks.TryRemove(t, out _),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        await _shutdownCts.CancelAsync().ConfigureAwait(false);
+        var pending = _backgroundTasks.Keys.ToArray();
+        if (pending.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        _shutdownCts.Dispose();
+        _refreshGate.Dispose();
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _shutdownCts.Cancel();
+        var pending = _backgroundTasks.Keys.ToArray();
+        if (pending.Length > 0)
+        {
+            try
+            {
+                Task.WaitAll(pending, TimeSpan.FromSeconds(2));
+            }
+            catch (AggregateException)
+            {
+            }
+        }
+
+        _shutdownCts.Dispose();
+        _refreshGate.Dispose();
     }
 
     private sealed record CandidateRoute(ModelRecord Model, CredentialRecord Credential, ILlmProvider Provider);

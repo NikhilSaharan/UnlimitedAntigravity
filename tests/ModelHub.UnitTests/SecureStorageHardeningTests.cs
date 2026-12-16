@@ -282,6 +282,103 @@ public sealed class SecureStorageHardeningTests : IDisposable
             }
         }
         Assert.True(hasFullControl, "Current user should have FullControl on data directory");
+        if (_db.IsDirectoryAclHardened)
+        {
+            Assert.True(sec.AreAccessRulesProtected, "Inherited permissions should be disabled when ACL hardening succeeds");
+        }
+        else
+        {
+            Assert.False(string.IsNullOrWhiteSpace(_db.DirectoryAclWarning));
+        }
+    }
+
+    [Fact]
+    public void Database_StrictAclMode_VerifiesOrFailsClosed()
+    {
+        var strictDir = Path.Combine(_testDir, "strict_acl");
+        try
+        {
+            using var db = new ModelHubDbContext(strictDir, requireStrictAcl: true);
+            Assert.True(db.IsDirectoryAclHardened);
+            Assert.Null(db.DirectoryAclWarning);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // In sandboxed/restricted temp environments where DACL protection cannot be applied,
+            // strict mode must fail closed rather than silently tolerating an unhardened directory.
+            Assert.True(true);
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentReadsAndWrites_SerializeSafely()
+    {
+        var workers = Enumerable.Range(0, 12).Select(i => Task.Run(() =>
+        {
+            var id = $"cred-{i}";
+            _db.UpsertCredential(id, "groq", $"Key {i}", Encoding.UTF8.GetBytes($"gsk_secret_{i}"));
+            _db.UpdateCredentialStatus(id, "Valid");
+            _ = _db.GetCredentials("groq");
+            var decrypted = _db.TryGetDecryptedSecret(id);
+            Assert.NotNull(decrypted);
+            _db.UpsertModel(new ModelRecord
+            {
+                Provider = "groq",
+                ModelId = $"model-{i}",
+                DisplayName = $"Model {i}",
+                ContextLength = 32768,
+                MaxOutput = 4096,
+                SupportsTools = true,
+                IsFree = true,
+                Enabled = true,
+                Rank = 80
+            });
+            _ = _db.GetAvailableModels(provider: "groq");
+            _db.SetCooldown(id, $"model-{i}", 5, "test");
+            _ = _db.IsOnCooldown(id, $"model-{i}");
+            _db.LogRequest(new RequestLogEntry
+            {
+                Provider = "groq",
+                Model = $"model-{i}",
+                StatusCode = 200,
+                LatencyMs = 10,
+                TtfbMs = 5
+            });
+        })).ToArray();
+
+        await Task.WhenAll(workers);
+        Assert.Equal(12, _db.GetCredentials("groq").Count);
+        Assert.Equal(12, _db.GetModels("groq").Count);
+    }
+
+    [Fact]
+    public void CorruptDatabaseWithWalAndShm_QuarantinesAllAndRecovers()
+    {
+        var corruptDir = Path.Combine(_testDir, "corrupt_wal_recovery");
+        Directory.CreateDirectory(corruptDir);
+        var dbPath = Path.Combine(corruptDir, "modelhub.db");
+
+        File.WriteAllText(dbPath, "NOT A VALID SQLITE FILE");
+        File.WriteAllText(dbPath + "-wal", "CORRUPT WAL");
+        File.WriteAllText(dbPath + "-shm", "CORRUPT SHM");
+
+        using var recoveredDb = new ModelHubDbContext(dbPath);
+        Assert.True(recoveredDb.RecoveredFromCorruption);
+        Assert.False(string.IsNullOrWhiteSpace(recoveredDb.LastRecoveryBackupPath));
+        Assert.True(File.Exists(recoveredDb.LastRecoveryBackupPath!));
+        Assert.False(File.Exists(dbPath + "-wal"));
+        Assert.False(File.Exists(dbPath + "-shm"));
+
+        recoveredDb.SetSetting("post_recovery_ok", "true");
+        Assert.Equal("true", recoveredDb.GetSetting("post_recovery_ok"));
+        recoveredDb.Dispose();
+
+        // Corrupt a second time in the same directory to verify collision-safe backup naming
+        File.WriteAllText(dbPath, "CORRUPT AGAIN");
+        using var recoveredAgain = new ModelHubDbContext(dbPath);
+        Assert.True(recoveredAgain.RecoveredFromCorruption);
+        Assert.NotEqual(recoveredDb.LastRecoveryBackupPath, recoveredAgain.LastRecoveryBackupPath);
+        Assert.Equal(2, Directory.GetFiles(corruptDir, "modelhub.db.corrupt.*.bak").Length);
     }
 
     public void Dispose()

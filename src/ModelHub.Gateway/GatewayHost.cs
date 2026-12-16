@@ -300,5 +300,6 @@ public sealed class GatewayHost : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await StopAsync().ConfigureAwait(false);
+        await _chatService.DisposeAsync().ConfigureAwait(false);
     }
 }

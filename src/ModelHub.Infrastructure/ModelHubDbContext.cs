@@ -29,8 +29,29 @@ public sealed class ModelHubDbContext : IDisposable
     // Database schema version
     private const int SchemaVersion = 1;
 
-    public ModelHubDbContext(string? dataPath = null)
+    /// <summary>
+    /// True if the database recovered from SQLITE_CORRUPT or SQLITE_NOTADB on open.
+    /// </summary>
+    public bool RecoveredFromCorruption { get; private set; }
+
+    /// <summary>
+    /// Path to the quarantined corrupt database file when recovery occurred.
+    /// </summary>
+    public string? LastRecoveryBackupPath { get; private set; }
+
+    /// <summary>
+    /// True if strict user-only ACL protection was verified on the data directory.
+    /// </summary>
+    public bool IsDirectoryAclHardened { get; private set; }
+
+    /// <summary>
+    /// Non-empty warning if strict ACL hardening could not be verified (only when requireStrictAcl is false).
+    /// </summary>
+    public string? DirectoryAclWarning { get; private set; }
+
+    public ModelHubDbContext(string? dataPath = null, bool? requireStrictAcl = null)
     {
+        var enforceStrictAcl = requireStrictAcl ?? string.IsNullOrWhiteSpace(dataPath);
         string dbPath;
         string dbDir;
         if (!string.IsNullOrWhiteSpace(dataPath))
@@ -54,30 +75,8 @@ public sealed class ModelHubDbContext : IDisposable
         }
 
         Directory.CreateDirectory(dbDir);
-        
-        // Restrict ACL to current user SID only with inheritance to child files/subdirectories (Phase 10 hardening)
-        try
-        {
-            var dirInfo = new DirectoryInfo(dbDir);
-            var sec = dirInfo.GetAccessControl();
-            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-            var currentUserSid = WindowsIdentity.GetCurrent().User;
-            if (currentUserSid is not null)
-            {
-                var rule = new System.Security.AccessControl.FileSystemAccessRule(
-                    currentUserSid,
-                    System.Security.AccessControl.FileSystemRights.FullControl,
-                    System.Security.AccessControl.InheritanceFlags.ContainerInherit |
-                    System.Security.AccessControl.InheritanceFlags.ObjectInherit,
-                    System.Security.AccessControl.PropagationFlags.None,
-                    System.Security.AccessControl.AccessControlType.Allow);
-                sec.ResetAccessRule(rule);
-                dirInfo.SetAccessControl(sec);
-            }
-        }
-        catch (UnauthorizedAccessException) { /* best effort */ }
-        catch (PlatformNotSupportedException) { /* best effort */ }
-        catch (IdentityNotMappedException) { /* best effort */ }
+
+        (IsDirectoryAclHardened, DirectoryAclWarning) = ApplyAndVerifyDirectoryAcl(dbDir, enforceStrictAcl);
 
         var csb = new SqliteConnectionStringBuilder { DataSource = dbPath, Mode = SqliteOpenMode.ReadWriteCreate };
         _connection = new SqliteConnection(csb.ToString());
@@ -87,26 +86,118 @@ public sealed class ModelHubDbContext : IDisposable
 
         try
         {
-            _connection.Open();
-            InitializeSchema();
-            MigrateIfNeeded();
+            OpenAndInitialize(_connection);
         }
         catch (SqliteException ex) when (ex.SqliteErrorCode is 11 or 26)
         {
-            // SQLITE_CORRUPT (11) or SQLITE_NOTADB (26): quarantine corrupt file and recover cleanly
+            // SQLITE_CORRUPT (11) or SQLITE_NOTADB (26): quarantine corrupt file + WAL/SHM companions and recover cleanly
             try { _connection.Dispose(); } catch (SqliteException) { }
             SqliteConnection.ClearAllPools();
 
-            if (File.Exists(dbPath))
-            {
-                var backupPath = $"{dbPath}.corrupt.{DateTime.UtcNow:yyyyMMddHHmmss}.bak";
-                File.Move(dbPath, backupPath, overwrite: true);
-            }
+            LastRecoveryBackupPath = QuarantineCorruptDatabaseFiles(dbPath);
+            RecoveredFromCorruption = true;
+            Log.Warning(
+                "Detected corrupt SQLite database at {DbPath} (code {Code}); quarantined to {BackupPath} and initialized clean database.",
+                dbPath,
+                ex.SqliteErrorCode,
+                LastRecoveryBackupPath);
 
             _connection = new SqliteConnection(csb.ToString());
-            _connection.Open();
-            InitializeSchema();
-            MigrateIfNeeded();
+            OpenAndInitialize(_connection);
+        }
+    }
+
+    private void OpenAndInitialize(SqliteConnection conn)
+    {
+        conn.Open();
+        using (var pragma = conn.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA busy_timeout=5000;";
+            pragma.ExecuteNonQuery();
+        }
+        InitializeSchema();
+        MigrateIfNeeded();
+    }
+
+    private static string? QuarantineCorruptDatabaseFiles(string dbPath)
+    {
+        var stamp = $"{DateTime.UtcNow:yyyyMMddHHmmssfff}_{Guid.NewGuid().ToString("N")[..6]}";
+        string? primaryBackup = null;
+
+        if (File.Exists(dbPath))
+        {
+            primaryBackup = $"{dbPath}.corrupt.{stamp}.bak";
+            File.Move(dbPath, primaryBackup, overwrite: false);
+        }
+
+        foreach (var suffix in new[] { "-wal", "-shm" })
+        {
+            var companion = dbPath + suffix;
+            if (File.Exists(companion))
+            {
+                var companionBackup = $"{dbPath}{suffix}.corrupt.{stamp}.bak";
+                File.Move(companion, companionBackup, overwrite: false);
+            }
+        }
+
+        return primaryBackup;
+    }
+
+    private static (bool Hardened, string? Warning) ApplyAndVerifyDirectoryAcl(string dbDir, bool requireStrictAcl)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return (false, "NTFS ACL hardening is only applicable on Windows.");
+        }
+
+        try
+        {
+            var dirInfo = new DirectoryInfo(dbDir);
+            var currentUserSid = WindowsIdentity.GetCurrent().User
+                ?? throw new IdentityNotMappedException("Unable to resolve current Windows user SID for directory ACL hardening.");
+
+            var sec = dirInfo.GetAccessControl();
+            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            var rule = new System.Security.AccessControl.FileSystemAccessRule(
+                currentUserSid,
+                System.Security.AccessControl.FileSystemRights.FullControl,
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit |
+                System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                System.Security.AccessControl.PropagationFlags.None,
+                System.Security.AccessControl.AccessControlType.Allow);
+            sec.ResetAccessRule(rule);
+            dirInfo.SetAccessControl(sec);
+
+            // Verify the resulting ACL strictly enforces protected user-only access
+            var verified = dirInfo.GetAccessControl();
+            if (!verified.AreAccessRulesProtected)
+            {
+                throw new UnauthorizedAccessException($"Directory ACL inheritance protection failed on '{dbDir}'.");
+            }
+
+            var rules = verified.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
+            foreach (System.Security.AccessControl.FileSystemAccessRule applied in rules)
+            {
+                if (applied.IdentityReference is not SecurityIdentifier sid || !sid.Equals(currentUserSid))
+                {
+                    throw new UnauthorizedAccessException($"Unexpected ACL principal '{applied.IdentityReference}' remains on '{dbDir}'.");
+                }
+            }
+
+            return (true, null);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IdentityNotMappedException)
+        {
+            Log.Error(ex, "Failed to apply or verify strict user-only ACL on data directory {Directory}", dbDir);
+            if (requireStrictAcl)
+            {
+                throw;
+            }
+            return (false, ex.Message);
+        }
+        catch (PlatformNotSupportedException ex)
+        {
+            return (false, ex.Message);
         }
     }
 
@@ -183,21 +274,37 @@ public sealed class ModelHubDbContext : IDisposable
         using var cmd = _connection.CreateCommand();
         cmd.CommandText = "SELECT value FROM settings WHERE key = 'schema_version'";
         var result = cmd.ExecuteScalar();
-        var currentVersion = result != null ? int.Parse(result.ToString()!, CultureInfo.InvariantCulture) : 0;
+        var currentVersion = result is not null && int.TryParse(result.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+            ? parsed
+            : 0;
 
-        if (currentVersion < SchemaVersion)
+        if (currentVersion >= SchemaVersion)
         {
-            Log.Information("Migrating database from version {From} to {To}", currentVersion, SchemaVersion);
-            // Future migrations go here
-            using var tx = _connection.BeginTransaction();
-            using var insertCmd = _connection.CreateCommand();
-            insertCmd.Transaction = tx;
-            insertCmd.CommandText = @"
-                INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', @v);
-            ";
-            insertCmd.Parameters.AddWithValue("@v", SchemaVersion);
-            insertCmd.ExecuteNonQuery();
-            tx.Commit();
+            return;
+        }
+
+        Log.Information("Migrating database from version {From} to {To}", currentVersion, SchemaVersion);
+        using var tx = _connection.BeginTransaction();
+        for (var nextVersion = currentVersion + 1; nextVersion <= SchemaVersion; nextVersion++)
+        {
+            ApplyMigrationStep(nextVersion, tx);
+        }
+
+        using var insertCmd = _connection.CreateCommand();
+        insertCmd.Transaction = tx;
+        insertCmd.CommandText = "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', @v);";
+        insertCmd.Parameters.AddWithValue("@v", SchemaVersion);
+        insertCmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    private static void ApplyMigrationStep(int targetVersion, SqliteTransaction tx)
+    {
+        _ = tx;
+        // Ordered schema migrations for targetVersion >= 2 will execute atomically inside tx.
+        if (targetVersion == 1)
+        {
+            return;
         }
     }
 
@@ -226,18 +333,21 @@ public sealed class ModelHubDbContext : IDisposable
     /// </summary>
     public void UpsertCredential(string id, string provider, string label, byte[] secretBlob, string? accountId = null)
     {
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = @"
-            INSERT OR REPLACE INTO credentials (id, provider, label, secret_blob, account_id, status, enabled, last_checked, created_at)
-            VALUES (@id, @provider, @label, @blob, @accountId, 'Unknown', 1, NULL, @created);
-        ";
-        cmd.Parameters.AddWithValue("@id", id);
-        cmd.Parameters.AddWithValue("@provider", provider);
-        cmd.Parameters.AddWithValue("@label", label);
-        cmd.Parameters.AddWithValue("@blob", Protect(secretBlob));
-        cmd.Parameters.AddWithValue("@accountId", (object?)accountId ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("@created", DateTime.UtcNow.ToString("o"));
-        cmd.ExecuteNonQuery();
+        lock (_sync)
+        {
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = @"
+                INSERT OR REPLACE INTO credentials (id, provider, label, secret_blob, account_id, status, enabled, last_checked, created_at)
+                VALUES (@id, @provider, @label, @blob, @accountId, 'Unknown', 1, NULL, @created);
+            ";
+            cmd.Parameters.AddWithValue("@id", id);
+            cmd.Parameters.AddWithValue("@provider", provider);
+            cmd.Parameters.AddWithValue("@label", label);
+            cmd.Parameters.AddWithValue("@blob", Protect(secretBlob));
+            cmd.Parameters.AddWithValue("@accountId", (object?)accountId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@created", DateTime.UtcNow.ToString("o"));
+            cmd.ExecuteNonQuery();
+        }
     }
 
     /// <summary>
@@ -246,31 +356,34 @@ public sealed class ModelHubDbContext : IDisposable
     public IReadOnlyList<CredentialRecord> GetCredentials(string? provider = null)
     {
         var list = new List<CredentialRecord>();
-        using var cmd = _connection.CreateCommand();
-        if (provider != null)
+        lock (_sync)
         {
-            cmd.CommandText = "SELECT id, provider, label, secret_blob, account_id, status, enabled, last_checked, created_at FROM credentials WHERE provider = @p";
-            cmd.Parameters.AddWithValue("@p", provider);
-        }
-        else
-        {
-            cmd.CommandText = "SELECT id, provider, label, secret_blob, account_id, status, enabled, last_checked, created_at FROM credentials";
-        }
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
-        {
-            list.Add(new CredentialRecord
+            using var cmd = _connection.CreateCommand();
+            if (provider != null)
             {
-                Id = reader.GetString(0),
-                Provider = reader.GetString(1),
-                Label = reader.GetString(2),
-                SecretBlob = (byte[])reader.GetValue(3),
-                AccountId = reader.IsDBNull(4) ? null : reader.GetString(4),
-                Status = reader.GetString(5),
-                Enabled = reader.GetInt32(6) == 1,
-                LastChecked = reader.IsDBNull(7) ? null : DateTime.Parse(reader.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
-                CreatedAt = DateTime.Parse(reader.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
-            });
+                cmd.CommandText = "SELECT id, provider, label, secret_blob, account_id, status, enabled, last_checked, created_at FROM credentials WHERE provider = @p";
+                cmd.Parameters.AddWithValue("@p", provider);
+            }
+            else
+            {
+                cmd.CommandText = "SELECT id, provider, label, secret_blob, account_id, status, enabled, last_checked, created_at FROM credentials";
+            }
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(new CredentialRecord
+                {
+                    Id = reader.GetString(0),
+                    Provider = reader.GetString(1),
+                    Label = reader.GetString(2),
+                    SecretBlob = (byte[])reader.GetValue(3),
+                    AccountId = reader.IsDBNull(4) ? null : reader.GetString(4),
+                    Status = reader.GetString(5),
+                    Enabled = reader.GetInt32(6) == 1,
+                    LastChecked = reader.IsDBNull(7) ? null : DateTime.Parse(reader.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                    CreatedAt = DateTime.Parse(reader.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+                });
+            }
         }
         return list;
     }
@@ -280,12 +393,15 @@ public sealed class ModelHubDbContext : IDisposable
     /// </summary>
     public void UpdateCredentialStatus(string id, string status)
     {
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = "UPDATE credentials SET status = @status, last_checked = @now WHERE id = @id";
-        cmd.Parameters.AddWithValue("@status", status);
-        cmd.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString("o"));
-        cmd.Parameters.AddWithValue("@id", id);
-        cmd.ExecuteNonQuery();
+        lock (_sync)
+        {
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = "UPDATE credentials SET status = @status, last_checked = @now WHERE id = @id";
+            cmd.Parameters.AddWithValue("@status", status);
+            cmd.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString("o"));
+            cmd.Parameters.AddWithValue("@id", id);
+            cmd.ExecuteNonQuery();
+        }
     }
 
     /// <summary>
@@ -293,11 +409,14 @@ public sealed class ModelHubDbContext : IDisposable
     /// </summary>
     public void SetCredentialEnabled(string id, bool enabled)
     {
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = "UPDATE credentials SET enabled = @e WHERE id = @id";
-        cmd.Parameters.AddWithValue("@e", enabled ? 1 : 0);
-        cmd.Parameters.AddWithValue("@id", id);
-        cmd.ExecuteNonQuery();
+        lock (_sync)
+        {
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = "UPDATE credentials SET enabled = @e WHERE id = @id";
+            cmd.Parameters.AddWithValue("@e", enabled ? 1 : 0);
+            cmd.Parameters.AddWithValue("@id", id);
+            cmd.ExecuteNonQuery();
+        }
     }
 
     /// <summary>
@@ -305,10 +424,13 @@ public sealed class ModelHubDbContext : IDisposable
     /// </summary>
     public void DeleteCredential(string id)
     {
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = "DELETE FROM credentials WHERE id = @id";
-        cmd.Parameters.AddWithValue("@id", id);
-        cmd.ExecuteNonQuery();
+        lock (_sync)
+        {
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = "DELETE FROM credentials WHERE id = @id";
+            cmd.Parameters.AddWithValue("@id", id);
+            cmd.ExecuteNonQuery();
+        }
     }
 
     // ==================== Models ====================
@@ -319,24 +441,27 @@ public sealed class ModelHubDbContext : IDisposable
     public void UpsertModel(ModelRecord model)
     {
         ArgumentNullException.ThrowIfNull(model);
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = @"
-            INSERT OR REPLACE INTO models 
-            (provider, model_id, display_name, context_length, max_output, supports_tools, supports_vision, is_free, enabled, rank, last_seen)
-            VALUES (@provider, @modelId, @display, @ctx, @maxOut, @tools, @vision, @free, @enabled, @rank, @seen);
-        ";
-        cmd.Parameters.AddWithValue("@provider", model.Provider);
-        cmd.Parameters.AddWithValue("@modelId", model.ModelId);
-        cmd.Parameters.AddWithValue("@display", model.DisplayName);
-        cmd.Parameters.AddWithValue("@ctx", model.ContextLength);
-        cmd.Parameters.AddWithValue("@maxOut", model.MaxOutput);
-        cmd.Parameters.AddWithValue("@tools", model.SupportsTools ? 1 : 0);
-        cmd.Parameters.AddWithValue("@vision", model.SupportsVision ? 1 : 0);
-        cmd.Parameters.AddWithValue("@free", model.IsFree ? 1 : 0);
-        cmd.Parameters.AddWithValue("@enabled", model.Enabled ? 1 : 0);
-        cmd.Parameters.AddWithValue("@rank", model.Rank);
-        cmd.Parameters.AddWithValue("@seen", DateTime.UtcNow.ToString("o"));
-        cmd.ExecuteNonQuery();
+        lock (_sync)
+        {
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = @"
+                INSERT OR REPLACE INTO models 
+                (provider, model_id, display_name, context_length, max_output, supports_tools, supports_vision, is_free, enabled, rank, last_seen)
+                VALUES (@provider, @modelId, @display, @ctx, @maxOut, @tools, @vision, @free, @enabled, @rank, @seen);
+            ";
+            cmd.Parameters.AddWithValue("@provider", model.Provider);
+            cmd.Parameters.AddWithValue("@modelId", model.ModelId);
+            cmd.Parameters.AddWithValue("@display", model.DisplayName);
+            cmd.Parameters.AddWithValue("@ctx", model.ContextLength);
+            cmd.Parameters.AddWithValue("@maxOut", model.MaxOutput);
+            cmd.Parameters.AddWithValue("@tools", model.SupportsTools ? 1 : 0);
+            cmd.Parameters.AddWithValue("@vision", model.SupportsVision ? 1 : 0);
+            cmd.Parameters.AddWithValue("@free", model.IsFree ? 1 : 0);
+            cmd.Parameters.AddWithValue("@enabled", model.Enabled ? 1 : 0);
+            cmd.Parameters.AddWithValue("@rank", model.Rank);
+            cmd.Parameters.AddWithValue("@seen", DateTime.UtcNow.ToString("o"));
+            cmd.ExecuteNonQuery();
+        }
     }
 
     /// <summary>
@@ -345,31 +470,34 @@ public sealed class ModelHubDbContext : IDisposable
     public IReadOnlyList<ModelRecord> GetModels(string? provider = null, bool? enabled = null)
     {
         var list = new List<ModelRecord>();
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = @"
-            SELECT provider, model_id, display_name, context_length, max_output, supports_tools, supports_vision, is_free, enabled, rank, last_seen
-            FROM models
-            WHERE (@p IS NULL OR provider = @p)
-              AND (@e IS NULL OR enabled = @e)";
-        cmd.Parameters.AddWithValue("@p", (object?)provider ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("@e", enabled.HasValue ? (enabled.Value ? 1 : 0) : DBNull.Value);
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
+        lock (_sync)
         {
-            list.Add(new ModelRecord
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = @"
+                SELECT provider, model_id, display_name, context_length, max_output, supports_tools, supports_vision, is_free, enabled, rank, last_seen
+                FROM models
+                WHERE (@p IS NULL OR provider = @p)
+                  AND (@e IS NULL OR enabled = @e)";
+            cmd.Parameters.AddWithValue("@p", (object?)provider ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@e", enabled.HasValue ? (enabled.Value ? 1 : 0) : DBNull.Value);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
             {
-                Provider = reader.GetString(0),
-                ModelId = reader.GetString(1),
-                DisplayName = reader.GetString(2),
-                ContextLength = reader.GetInt32(3),
-                MaxOutput = reader.GetInt32(4),
-                SupportsTools = reader.GetInt32(5) == 1,
-                SupportsVision = reader.GetInt32(6) == 1,
-                IsFree = reader.GetInt32(7) == 1,
-                Enabled = reader.GetInt32(8) == 1,
-                Rank = reader.GetInt32(9),
-                LastSeen = DateTime.Parse(reader.GetString(10), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
-            });
+                list.Add(new ModelRecord
+                {
+                    Provider = reader.GetString(0),
+                    ModelId = reader.GetString(1),
+                    DisplayName = reader.GetString(2),
+                    ContextLength = reader.GetInt32(3),
+                    MaxOutput = reader.GetInt32(4),
+                    SupportsTools = reader.GetInt32(5) == 1,
+                    SupportsVision = reader.GetInt32(6) == 1,
+                    IsFree = reader.GetInt32(7) == 1,
+                    Enabled = reader.GetInt32(8) == 1,
+                    Rank = reader.GetInt32(9),
+                    LastSeen = DateTime.Parse(reader.GetString(10), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+                });
+            }
         }
         return list;
     }
@@ -875,13 +1003,20 @@ public sealed class ModelHubDbContext : IDisposable
     /// </summary>
     public byte[]? TryGetDecryptedSecret(string credentialId)
     {
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = "SELECT secret_blob FROM credentials WHERE id = @id";
-        cmd.Parameters.AddWithValue("@id", credentialId);
-        var result = cmd.ExecuteScalar();
-        if (result == null) return null;
-        
-        var blob = (byte[])result;
+        byte[] blob;
+        lock (_sync)
+        {
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = "SELECT secret_blob FROM credentials WHERE id = @id";
+            cmd.Parameters.AddWithValue("@id", credentialId);
+            var result = cmd.ExecuteScalar();
+            if (result is null || result == DBNull.Value)
+            {
+                return null;
+            }
+            blob = (byte[])result;
+        }
+
         try
         {
             return Unprotect(blob);
@@ -899,25 +1034,32 @@ public sealed class ModelHubDbContext : IDisposable
     /// </summary>
     public (CredentialRecord Record, byte[] Secret)? GetCredentialWithSecret(string credentialId)
     {
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = "SELECT id, provider, label, secret_blob, account_id, status, enabled, last_checked, created_at FROM credentials WHERE id = @id";
-        cmd.Parameters.AddWithValue("@id", credentialId);
-        using var reader = cmd.ExecuteReader();
-        if (!reader.Read()) return null;
-        
-        var record = new CredentialRecord
+        CredentialRecord record;
+        lock (_sync)
         {
-            Id = reader.GetString(0),
-            Provider = reader.GetString(1),
-            Label = reader.GetString(2),
-            SecretBlob = (byte[])reader.GetValue(3),
-            AccountId = reader.IsDBNull(4) ? null : reader.GetString(4),
-            Status = reader.GetString(5),
-            Enabled = reader.GetInt32(6) == 1,
-            LastChecked = reader.IsDBNull(7) ? null : DateTime.Parse(reader.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
-            CreatedAt = DateTime.Parse(reader.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
-        };
-        
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = "SELECT id, provider, label, secret_blob, account_id, status, enabled, last_checked, created_at FROM credentials WHERE id = @id";
+            cmd.Parameters.AddWithValue("@id", credentialId);
+            using var reader = cmd.ExecuteReader();
+            if (!reader.Read())
+            {
+                return null;
+            }
+
+            record = new CredentialRecord
+            {
+                Id = reader.GetString(0),
+                Provider = reader.GetString(1),
+                Label = reader.GetString(2),
+                SecretBlob = (byte[])reader.GetValue(3),
+                AccountId = reader.IsDBNull(4) ? null : reader.GetString(4),
+                Status = reader.GetString(5),
+                Enabled = reader.GetInt32(6) == 1,
+                LastChecked = reader.IsDBNull(7) ? null : DateTime.Parse(reader.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                CreatedAt = DateTime.Parse(reader.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+            };
+        }
+
         try
         {
             var secret = Unprotect(record.SecretBlob);
@@ -931,14 +1073,17 @@ public sealed class ModelHubDbContext : IDisposable
 
     public void Dispose()
     {
-        if (!_disposed)
+        lock (_sync)
         {
-            if (_connection is not null)
+            if (!_disposed)
             {
-                SqliteConnection.ClearPool(_connection);
-                _connection.Dispose();
+                if (_connection is not null)
+                {
+                    SqliteConnection.ClearPool(_connection);
+                    _connection.Dispose();
+                }
+                _disposed = true;
             }
-            _disposed = true;
         }
     }
 }

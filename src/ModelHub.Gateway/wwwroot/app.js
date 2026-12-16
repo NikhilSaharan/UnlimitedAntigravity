@@ -72,6 +72,24 @@ function esc(value) {
     .replaceAll("'", '&#39;');
 }
 
+function safeHttpUrl(value) {
+  try {
+    const u = new URL(String(value ?? ''), window.location.origin);
+    if (u.protocol === 'https:' || u.protocol === 'http:') {
+      return esc(u.href);
+    }
+  } catch {
+    // fallback below
+  }
+  return '#';
+}
+
+function safeNum(value, min = 0, max = Number.MAX_SAFE_INTEGER, fallback = 0) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
 async function loadTabData(tab) {
   if (tab === 'providers') {
     const res = await api('/api/ui/providers');
@@ -177,7 +195,7 @@ function renderProviders() {
         ${keysHtml || '<div style="font-size:12px;color:var(--text-muted)">No API keys configured yet.</div>'}
         <div class="row" style="margin-top:auto;justify-content:space-between;">
           <button class="btn primary sm" data-action="open-add-key" data-provider="${esc(p.id)}">+ Add Key</button>
-          <a class="btn sm" href="${esc(p.getApiKeyUrl)}" target="_blank" rel="noopener noreferrer">Get API Key &nearr;</a>
+          <a class="btn sm" href="${safeHttpUrl(p.getApiKeyUrl)}" target="_blank" rel="noopener noreferrer">Get API Key &nearr;</a>
         </div>
       </div>
     `;
@@ -261,21 +279,21 @@ function renderModels() {
       </td>
       <td>
         <div class="meter">
-          <div class="meter-track"><div class="meter-fill meter-rel" style="width:${m.reliability}%"></div></div>
-          <span>${m.reliability}</span>
+          <div class="meter-track"><div class="meter-fill meter-rel" style="width:${safeNum(m.reliability, 0, 100)}%"></div></div>
+          <span>${safeNum(m.reliability, 0, 100)}</span>
         </div>
       </td>
       <td>
         <div class="meter">
-          <div class="meter-track"><div class="meter-fill meter-spd" style="width:${m.speed}%"></div></div>
-          <span>${m.speed}</span>
+          <div class="meter-track"><div class="meter-fill meter-spd" style="width:${safeNum(m.speed, 0, 100)}%"></div></div>
+          <span>${safeNum(m.speed, 0, 100)}</span>
         </div>
       </td>
       <td>
         <div class="meter">
-          <div class="meter-track"><div class="meter-fill meter-int" style="width:${m.rank}%"></div></div>
+          <div class="meter-track"><div class="meter-fill meter-int" style="width:${safeNum(m.rank, 0, 100)}%"></div></div>
           <input class="input" style="width:54px;padding:3px 6px;" type="number" min="1" max="100"
-                 value="${m.rank}" data-action="rank-model" data-provider="${esc(m.provider)}" data-model="${esc(m.modelId)}" />
+                 value="${safeNum(m.rank, 1, 100, 50)}" data-action="rank-model" data-provider="${esc(m.provider)}" data-model="${esc(m.modelId)}" />
         </div>
       </td>
       <td class="mono"><strong>${m.score.toFixed(3)}</strong></td>
@@ -446,11 +464,11 @@ function renderLogs() {
         <td class="mono">${esc(new Date(l.timestamp).toLocaleTimeString())}</td>
         <td><span class="badge info">${esc(l.provider)}</span></td>
         <td class="mono">${esc(l.model)}</td>
-        <td><span class="badge ${statusCls}">${l.statusCode}</span></td>
-        <td>${l.latencyMs} ms</td>
-        <td>${l.ttfbMs} ms</td>
-        <td>${l.promptTokens} / ${l.completionTokens}</td>
-        <td>${l.attempts}</td>
+        <td><span class="badge ${statusCls}">${safeNum(l.statusCode, 0, 999)}</span></td>
+        <td>${safeNum(l.latencyMs)} ms</td>
+        <td>${safeNum(l.ttfbMs)} ms</td>
+        <td>${safeNum(l.promptTokens)} / ${safeNum(l.completionTokens)}</td>
+        <td>${safeNum(l.attempts)}</td>
         <td style="color:var(--text-muted)">${esc(l.failoverReason || '-')}</td>
       </tr>
     `;
