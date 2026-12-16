@@ -1,0 +1,25 @@
+# .NET build outputs
+bin/
+obj/
+out/
+artifacts/
+publish/
+
+# NuGet packages & local tool caches
+packages/
+*.nupkg
+*.snupkg
+.vs/
+.vscode/
+
+# Local runtime / test / scratch directories
+dotnet_home/
+appdata/
+test.txt
+*.user
+*.suo
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.zip

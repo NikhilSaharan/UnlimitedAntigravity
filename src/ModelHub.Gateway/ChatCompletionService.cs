@@ -1,0 +1,862 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
+using ModelHub.Core;
+using ModelHub.Infrastructure;
+using ModelHub.Providers;
+
+namespace ModelHub.Gateway;
+
+/// <summary>
+/// Handles OpenAI-compatible /v1/chat/completions routing, pre-TTFB failover,
+/// SSE streaming passthrough, and metadata-only request logging.
+/// </summary>
+public sealed class ChatCompletionService
+{
+    public static readonly IReadOnlyList<string> VirtualRouterIds =
+    [
+        "auto",
+        "auto:balanced",
+        "auto:smart",
+        "auto:fast",
+        "auto:reliable"
+    ];
+
+    private const int MaxFailoverAttempts = 8;
+
+    private readonly ModelHubDbContext _db;
+    private readonly Dictionary<string, ILlmProvider> _providers;
+    private readonly IModelDiscoveryService? _discovery;
+    private readonly StickySessionManager _stickySessions;
+    private readonly ThoughtSignatureCache? _thoughtSignatures;
+    private readonly ConcurrentDictionary<string, ModelMetrics> _metrics = new(StringComparer.OrdinalIgnoreCase);
+
+    public ChatCompletionService(
+        ModelHubDbContext db,
+        IEnumerable<ILlmProvider> providers,
+        IModelDiscoveryService? discovery = null,
+        StickySessionManager? stickySessions = null,
+        ThoughtSignatureCache? thoughtSignatures = null)
+    {
+        ArgumentNullException.ThrowIfNull(db);
+        ArgumentNullException.ThrowIfNull(providers);
+
+        _db = db;
+        _discovery = discovery;
+        _stickySessions = stickySessions ?? new StickySessionManager();
+        _providers = new Dictionary<string, ILlmProvider>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in providers)
+        {
+            _providers[p.Descriptor.Id] = p;
+        }
+        _thoughtSignatures = thoughtSignatures
+            ?? _providers.Values.OfType<GoogleAiStudioProvider>().FirstOrDefault()?.ThoughtSignatures;
+    }
+
+    public static bool IsVirtualModel(string? modelId)
+    {
+        if (string.IsNullOrWhiteSpace(modelId))
+        {
+            return false;
+        }
+
+        foreach (var v in VirtualRouterIds)
+        {
+            if (string.Equals(v, modelId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public async Task ExecuteAsync(HttpContext context, ChatRequest request, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(request);
+
+        var requestedModel = string.IsNullOrWhiteSpace(request.Model) ? "auto" : request.Model.Trim();
+        var sessionId = context.Request.Headers["X-Session-Id"].ToString();
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            sessionId = null;
+        }
+
+        var candidates = ResolveCandidates(request, requestedModel, sessionId);
+
+        if (candidates.Count == 0)
+        {
+            await LoopbackSecurityMiddleware.WriteOpenAiErrorAsync(
+                context,
+                StatusCodes.Status503ServiceUnavailable,
+                $"No available models found for '{requestedModel}'. Add a valid API key or enable a compatible model.",
+                type: "model_unavailable",
+                code: "model_unavailable").ConfigureAwait(false);
+            return;
+        }
+
+        var sw = Stopwatch.StartNew();
+        UpstreamResponse? lastError = null;
+        string? lastFailoverReason = null;
+        var attempts = 0;
+        var maxAttempts = Math.Min(candidates.Count, MaxFailoverAttempts);
+
+        for (int i = 0; i < maxAttempts; i++)
+        {
+            var candidate = candidates[i];
+            attempts++;
+
+            var secretBytes = _db.TryGetDecryptedSecret(candidate.Credential.Id);
+            if (secretBytes is null || secretBytes.Length == 0)
+            {
+                lastFailoverReason = "credential_decrypt_failed";
+                continue;
+            }
+
+            var transientCred = new Credential
+            {
+                Provider = candidate.Provider.Descriptor.Id,
+                Label = candidate.Credential.Label,
+                PlaintextApiKey = Encoding.UTF8.GetString(secretBytes),
+                AccountId = candidate.Credential.AccountId
+            };
+
+            var upstreamRequest = request with { Model = candidate.Model.ModelId };
+            var attemptStartMs = sw.ElapsedMilliseconds;
+            var response = await candidate.Provider.SendChatAsync(transientCred, upstreamRequest, ct).ConfigureAwait(false);
+
+            if (!response.IsError)
+            {
+                if (request.Stream)
+                {
+                    var streamResult = await TryStreamResponseAsync(
+                        context,
+                        request,
+                        response,
+                        candidate,
+                        requestedModel,
+                        sw,
+                        attemptStartMs,
+                        attempts,
+                        lastFailoverReason,
+                        ct).ConfigureAwait(false);
+
+                    if (streamResult.StartedClientStream)
+                    {
+                        _db.ClearCooldown(candidate.Credential.Id, candidate.Model.ModelId);
+                        if (IsVirtualModel(requestedModel))
+                        {
+                            _stickySessions.Record(
+                                request,
+                                new StickyBinding(candidate.Provider.Descriptor.Id, candidate.Model.ModelId, candidate.Credential.Id),
+                                streamResult.CollectedToolCalls,
+                                sessionId);
+                        }
+                        return;
+                    }
+
+                    // Pre-TTFB streaming failure: apply failover and try next candidate
+                    lastError = streamResult.PreTtfbError;
+                    lastFailoverReason = streamResult.FailoverReason ?? "stream_pre_ttfb_error";
+                    if (lastError is not null)
+                    {
+                        ApplyFailoverState(candidate, lastError);
+                    }
+                    continue;
+                }
+
+                // Non-streaming success: rescue tool calls, extract <think>, and repair arguments JSON
+                var processedResponse = ToolRescueEngine.ProcessResponse(request, response);
+                if (processedResponse.ToolCalls is { Count: > 0 } && _thoughtSignatures is not null)
+                {
+                    foreach (var tc in processedResponse.ToolCalls)
+                    {
+                        if (!string.IsNullOrEmpty(tc.ThoughtSignature))
+                        {
+                            _thoughtSignatures.Set(tc.Id, tc.Name, tc.Arguments, tc.ThoughtSignature);
+                        }
+                    }
+                }
+
+                var latencyMs = (int)sw.ElapsedMilliseconds;
+                RecordSuccessMetrics(candidate.Provider.Descriptor.Id, candidate.Model.ModelId, latencyMs);
+                _db.ClearCooldown(candidate.Credential.Id, candidate.Model.ModelId);
+                if (IsVirtualModel(requestedModel))
+                {
+                    _stickySessions.Record(
+                        request,
+                        new StickyBinding(candidate.Provider.Descriptor.Id, candidate.Model.ModelId, candidate.Credential.Id),
+                        processedResponse.ToolCalls,
+                        sessionId);
+                }
+
+                _db.LogRequest(new RequestLogEntry
+                {
+                    Id = Guid.NewGuid().ToString(),
+                    Timestamp = DateTime.UtcNow,
+                    Provider = candidate.Provider.Descriptor.Id,
+                    Model = candidate.Model.ModelId,
+                    StatusCode = processedResponse.StatusCode ?? 200,
+                    LatencyMs = latencyMs,
+                    TtfbMs = latencyMs,
+                    PromptTokens = processedResponse.PromptTokens,
+                    CompletionTokens = processedResponse.CompletionTokens,
+                    Attempts = attempts,
+                    FailoverReason = lastFailoverReason
+                });
+
+                await WriteNonStreamingCompletionAsync(context, processedResponse, requestedModel, candidate.Model.ModelId, ct)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            // Error before sending anything to client
+            lastError = response;
+            var decision = ApplyFailoverState(candidate, response);
+            lastFailoverReason = $"{response.StatusCode ?? 0}:{decision.Reason}";
+
+            if (!decision.ShouldRetry)
+            {
+                break;
+            }
+        }
+
+        // All candidates exhausted or non-retriable 400 error
+        var finalStatus = lastError?.StatusCode is >= 400 and < 600
+            ? lastError.StatusCode.Value
+            : StatusCodes.Status502BadGateway;
+        var finalMessage = lastError?.ErrorMessage ?? "All upstream providers failed to complete the request.";
+
+        _db.LogRequest(new RequestLogEntry
+        {
+            Id = Guid.NewGuid().ToString(),
+            Timestamp = DateTime.UtcNow,
+            Provider = candidates[Math.Max(0, attempts - 1)].Provider.Descriptor.Id,
+            Model = candidates[Math.Max(0, attempts - 1)].Model.ModelId,
+            StatusCode = finalStatus,
+            LatencyMs = (int)sw.ElapsedMilliseconds,
+            TtfbMs = 0,
+            Attempts = attempts,
+            FailoverReason = lastFailoverReason
+        });
+
+        await LoopbackSecurityMiddleware.WriteOpenAiErrorAsync(
+            context,
+            finalStatus,
+            finalMessage,
+            type: finalStatus == 400 ? "invalid_request_error" : "upstream_error",
+            code: lastError?.UpstreamError.ToString()).ConfigureAwait(false);
+    }
+
+    private List<CandidateRoute> ResolveCandidates(ChatRequest request, string requestedModel, string? sessionId)
+    {
+        var requiresTools = request.Tools is { Count: > 0 };
+        var requiresVision = ContainsVisionContent(request);
+        var minContext = EstimateMinContextTokens(request);
+
+        var isVirtual = IsVirtualModel(requestedModel);
+        string? pinnedProvider = null;
+        var pinnedModelId = requestedModel;
+
+        if (!isVirtual)
+        {
+            var slashIdx = requestedModel.IndexOf('/', StringComparison.Ordinal);
+            if (slashIdx > 0)
+            {
+                var prefix = requestedModel[..slashIdx];
+                if (_providers.ContainsKey(prefix))
+                {
+                    pinnedProvider = prefix;
+                    pinnedModelId = requestedModel[(slashIdx + 1)..];
+                }
+            }
+        }
+
+        var dbModels = _db.GetAvailableModels(
+            requiresTools: isVirtual && requiresTools ? true : null,
+            onlyFree: null,
+            provider: pinnedProvider);
+
+        var credentialsByProvider = _db.GetCredentials()
+            .Where(c => c.Enabled && !string.Equals(c.Status, KeyStatus.Invalid.ToString(), StringComparison.OrdinalIgnoreCase))
+            .GroupBy(c => c.Provider, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                g => g.Key,
+                g => g.OrderByDescending(c => string.Equals(c.Status, KeyStatus.Valid.ToString(), StringComparison.OrdinalIgnoreCase)).ToList(),
+                StringComparer.OrdinalIgnoreCase);
+
+        var routes = new List<(CandidateRoute Route, double Score)>();
+
+        foreach (var modelRec in dbModels)
+        {
+            if (!isVirtual &&
+                !string.Equals(modelRec.ModelId, pinnedModelId, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals($"{modelRec.Provider}/{modelRec.ModelId}", requestedModel, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(modelRec.DisplayName, requestedModel, StringComparison.OrdinalIgnoreCase) &&
+                !(!requestedModel.Contains('/', StringComparison.Ordinal) &&
+                  modelRec.ModelId.EndsWith($"/{requestedModel}", StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            if (!_providers.TryGetValue(modelRec.Provider, out var provider))
+            {
+                continue;
+            }
+
+            if (!credentialsByProvider.TryGetValue(modelRec.Provider, out var creds))
+            {
+                continue;
+            }
+
+            var modelInfo = new ModelInfo
+            {
+                Provider = modelRec.Provider,
+                ModelId = modelRec.ModelId,
+                DisplayName = modelRec.DisplayName,
+                ContextLength = modelRec.ContextLength,
+                MaxOutputTokens = modelRec.MaxOutput,
+                SupportsTools = modelRec.SupportsTools,
+                SupportsVision = modelRec.SupportsVision,
+                IsFree = modelRec.IsFree,
+                Rank = modelRec.Rank
+            };
+
+            foreach (var cred in creds)
+            {
+                var notCooling = !_db.IsOnCooldown(cred.Id, modelRec.ModelId);
+                if (isVirtual)
+                {
+                    if (!SmartRouter.IsModelAvailable(
+                            modelInfo,
+                            isKeyValid: true,
+                            isModelEnabled: modelRec.Enabled,
+                            isNotCooling: notCooling,
+                            requiresTools: requiresTools,
+                            requiresVision: requiresVision,
+                            minContextLength: minContext))
+                    {
+                        continue;
+                    }
+                }
+                else if (!notCooling)
+                {
+                    continue;
+                }
+
+                var (reliability, speed) = GetMetrics(modelRec.Provider, modelRec.ModelId);
+                var score = isVirtual
+                    ? SmartRouter.ScoreModel(reliability, speed, modelRec.Rank, requestedModel)
+                    : modelRec.Rank / 100.0;
+
+                routes.Add((new CandidateRoute(modelRec, cred, provider), score));
+            }
+        }
+
+        var ordered = routes
+            .OrderByDescending(r => r.Score)
+            .Select(r => r.Route)
+            .ToList();
+
+        if (isVirtual && ordered.Count > 1)
+        {
+            var sticky = _stickySessions.TryResolve(request, sessionId);
+            if (sticky is not null)
+            {
+                var idx = ordered.FindIndex(c =>
+                    string.Equals(c.Provider.Descriptor.Id, sticky.Provider, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(c.Model.ModelId, sticky.ModelId, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(c.Credential.Id, sticky.CredentialId, StringComparison.Ordinal));
+                if (idx > 0)
+                {
+                    var match = ordered[idx];
+                    ordered.RemoveAt(idx);
+                    ordered.Insert(0, match);
+                }
+            }
+        }
+
+        return ordered;
+    }
+
+    private FailoverDecision ApplyFailoverState(CandidateRoute candidate, UpstreamResponse error)
+    {
+        var priorStrikes = _db.GetCooldownStrikes(candidate.Credential.Id, candidate.Model.ModelId);
+        var decision = FailoverPolicy.Evaluate(error, priorStrikes);
+
+        if (decision.Action != FailoverAction.ReturnToClient)
+        {
+            RecordFailureMetrics(candidate.Provider.Descriptor.Id, candidate.Model.ModelId);
+        }
+
+        switch (decision.Action)
+        {
+            case FailoverAction.ReturnToClient:
+                return decision;
+
+            case FailoverAction.MarkKeyInvalid:
+                _db.UpdateCredentialStatus(candidate.Credential.Id, KeyStatus.Invalid.ToString());
+                return decision;
+
+            case FailoverAction.MarkModelUnavailable:
+                _db.MarkModelUnavailable(candidate.Provider.Descriptor.Id, candidate.Model.ModelId);
+                if (_discovery is not null)
+                {
+                    var pid = candidate.Provider.Descriptor.Id;
+                    _ = Task.Run(() => _discovery.RefreshProviderAsync(pid, CancellationToken.None));
+                }
+                return decision;
+
+            default:
+                if (decision.CooldownSeconds > 0)
+                {
+                    if (decision.Scope == CooldownScope.WholeCredential)
+                    {
+                        _db.SetCredentialCooldown(candidate.Credential.Id, decision.CooldownSeconds, decision.Reason);
+                    }
+                    else
+                    {
+                        _db.SetCooldown(candidate.Credential.Id, candidate.Model.ModelId, decision.CooldownSeconds, decision.Reason);
+                    }
+                }
+                return decision;
+        }
+    }
+
+    private async Task<StreamDispatchResult> TryStreamResponseAsync(
+        HttpContext context,
+        ChatRequest request,
+        UpstreamResponse upstream,
+        CandidateRoute candidate,
+        string requestedModel,
+        Stopwatch totalSw,
+        long attemptStartMs,
+        int attempts,
+        string? priorFailoverReason,
+        CancellationToken ct)
+    {
+        var started = false;
+        var ttfbMs = 0;
+        var responseModel = IsVirtualModel(requestedModel) ? candidate.Model.ModelId : requestedModel;
+        var transformer = new StreamingResponseTransformer(request, responseModel, _thoughtSignatures);
+
+        try
+        {
+            using var httpResp = upstream.HttpResponse;
+            using var respStream = upstream.ResponseStream;
+            if (respStream is null)
+            {
+                return new StreamDispatchResult(
+                    StartedClientStream: false,
+                    PreTtfbError: new UpstreamResponse
+                    {
+                        IsError = true,
+                        StatusCode = 502,
+                        UpstreamError = UpstreamErrorType.TimeoutOrServerError,
+                        ErrorMessage = "Upstream provider returned empty response stream."
+                    },
+                    FailoverReason: "empty_stream");
+            }
+
+            await foreach (var evt in SseParser.ParseAsync(respStream, ct).ConfigureAwait(false))
+            {
+                if (evt.IsComment)
+                {
+                    continue;
+                }
+
+                if (evt.IsError)
+                {
+                    var errMsg = UpstreamErrorMapper.Redact(evt.ErrorMessage ?? "Upstream streaming error.");
+                    if (!started)
+                    {
+                        return new StreamDispatchResult(
+                            StartedClientStream: false,
+                            PreTtfbError: new UpstreamResponse
+                            {
+                                IsError = true,
+                                StatusCode = 502,
+                                UpstreamError = UpstreamErrorType.TimeoutOrServerError,
+                                ErrorMessage = errMsg
+                            },
+                            FailoverReason: "stream_pre_ttfb_error_event");
+                    }
+
+                    // Post-TTFB error: emit error frame and close stream cleanly (NO failover)
+                    var errFrame = JsonSerializer.Serialize(new
+                    {
+                        error = new
+                        {
+                            message = errMsg,
+                            type = "upstream_error",
+                            code = evt.ErrorCode
+                        }
+                    });
+                    await WriteSseFrameAsync(context.Response, errFrame, ct).ConfigureAwait(false);
+                    await WriteSseFrameAsync(context.Response, "[DONE]", ct).ConfigureAwait(false);
+
+                    _db.LogRequest(new RequestLogEntry
+                    {
+                        Id = Guid.NewGuid().ToString(),
+                        Timestamp = DateTime.UtcNow,
+                        Provider = candidate.Provider.Descriptor.Id,
+                        Model = candidate.Model.ModelId,
+                        StatusCode = 200,
+                        LatencyMs = (int)totalSw.ElapsedMilliseconds,
+                        TtfbMs = ttfbMs,
+                        Attempts = attempts,
+                        FailoverReason = "post_ttfb_stream_error"
+                    });
+
+                    return new StreamDispatchResult(true, null, null, transformer.GetCollectedToolCalls());
+                }
+
+                if (evt.IsDone)
+                {
+                    var trailing = transformer.FlushRemaining();
+                    if (!started && trailing.Count == 0)
+                    {
+                        return new StreamDispatchResult(
+                            StartedClientStream: false,
+                            PreTtfbError: new UpstreamResponse
+                            {
+                                IsError = true,
+                                StatusCode = 502,
+                                UpstreamError = UpstreamErrorType.TimeoutOrServerError,
+                                ErrorMessage = "Upstream stream ended without emitting tokens."
+                            },
+                            FailoverReason: "empty_done_stream");
+                    }
+
+                    foreach (var frame in trailing)
+                    {
+                        EnsureStreamStarted(context, totalSw, attemptStartMs, ref started, ref ttfbMs);
+                        await WriteSseFrameAsync(context.Response, frame, ct).ConfigureAwait(false);
+                    }
+
+                    await WriteSseFrameAsync(context.Response, "[DONE]", ct).ConfigureAwait(false);
+                    var totalLatency = (int)totalSw.ElapsedMilliseconds;
+                    RecordSuccessMetrics(candidate.Provider.Descriptor.Id, candidate.Model.ModelId, totalLatency);
+
+                    _db.LogRequest(new RequestLogEntry
+                    {
+                        Id = Guid.NewGuid().ToString(),
+                        Timestamp = DateTime.UtcNow,
+                        Provider = candidate.Provider.Descriptor.Id,
+                        Model = candidate.Model.ModelId,
+                        StatusCode = 200,
+                        LatencyMs = totalLatency,
+                        TtfbMs = ttfbMs,
+                        Attempts = attempts,
+                        FailoverReason = priorFailoverReason
+                    });
+
+                    return new StreamDispatchResult(true, null, null, transformer.GetCollectedToolCalls());
+                }
+
+                var outFrames = transformer.ProcessJsonFrame(evt.Data);
+                foreach (var frame in outFrames)
+                {
+                    EnsureStreamStarted(context, totalSw, attemptStartMs, ref started, ref ttfbMs);
+                    await WriteSseFrameAsync(context.Response, frame, ct).ConfigureAwait(false);
+                }
+                evt.Json?.Dispose();
+            }
+
+            var remaining = transformer.FlushRemaining();
+            if (!started && remaining.Count == 0)
+            {
+                return new StreamDispatchResult(
+                    StartedClientStream: false,
+                    PreTtfbError: new UpstreamResponse
+                    {
+                        IsError = true,
+                        StatusCode = 502,
+                        UpstreamError = UpstreamErrorType.TimeoutOrServerError,
+                        ErrorMessage = "Upstream stream closed before first byte."
+                    },
+                    FailoverReason: "stream_eof_before_ttfb");
+            }
+
+            foreach (var frame in remaining)
+            {
+                EnsureStreamStarted(context, totalSw, attemptStartMs, ref started, ref ttfbMs);
+                await WriteSseFrameAsync(context.Response, frame, ct).ConfigureAwait(false);
+            }
+
+            await WriteSseFrameAsync(context.Response, "[DONE]", ct).ConfigureAwait(false);
+            var latency = (int)totalSw.ElapsedMilliseconds;
+            RecordSuccessMetrics(candidate.Provider.Descriptor.Id, candidate.Model.ModelId, latency);
+
+            _db.LogRequest(new RequestLogEntry
+            {
+                Id = Guid.NewGuid().ToString(),
+                Timestamp = DateTime.UtcNow,
+                Provider = candidate.Provider.Descriptor.Id,
+                Model = candidate.Model.ModelId,
+                StatusCode = 200,
+                LatencyMs = latency,
+                TtfbMs = ttfbMs,
+                Attempts = attempts,
+                FailoverReason = priorFailoverReason
+            });
+
+            return new StreamDispatchResult(true, null, null, transformer.GetCollectedToolCalls());
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (!started && ex is HttpRequestException or IOException)
+        {
+            return new StreamDispatchResult(
+                false,
+                new UpstreamResponse
+                {
+                    IsError = true,
+                    StatusCode = 502,
+                    UpstreamError = UpstreamErrorType.NetworkError,
+                    ErrorMessage = UpstreamErrorMapper.Redact(ex.Message)
+                },
+                "stream_network_error_pre_ttfb");
+        }
+        catch (InvalidOperationException ex) when (!started)
+        {
+            return new StreamDispatchResult(
+                false,
+                new UpstreamResponse
+                {
+                    IsError = true,
+                    StatusCode = 502,
+                    UpstreamError = UpstreamErrorType.TimeoutOrServerError,
+                    ErrorMessage = UpstreamErrorMapper.Redact(ex.Message)
+                },
+                "stream_parse_error_pre_ttfb");
+        }
+        catch (Exception ex) when (started && ex is HttpRequestException or IOException or InvalidOperationException)
+        {
+            var errMsg = UpstreamErrorMapper.Redact(ex.Message);
+            var errFrame = JsonSerializer.Serialize(new
+            {
+                error = new
+                {
+                    message = errMsg,
+                    type = "network_error",
+                    code = "stream_interrupted"
+                }
+            });
+            try
+            {
+                await WriteSseFrameAsync(context.Response, errFrame, ct).ConfigureAwait(false);
+                await WriteSseFrameAsync(context.Response, "[DONE]", ct).ConfigureAwait(false);
+            }
+            catch (Exception writeEx) when (writeEx is IOException or ObjectDisposedException)
+            {
+            }
+
+            _db.LogRequest(new RequestLogEntry
+            {
+                Id = Guid.NewGuid().ToString(),
+                Timestamp = DateTime.UtcNow,
+                Provider = candidate.Provider.Descriptor.Id,
+                Model = candidate.Model.ModelId,
+                StatusCode = 200,
+                LatencyMs = (int)totalSw.ElapsedMilliseconds,
+                TtfbMs = ttfbMs,
+                Attempts = attempts,
+                FailoverReason = "post_ttfb_network_drop"
+            });
+
+            return new StreamDispatchResult(true, null, null, transformer.GetCollectedToolCalls());
+        }
+    }
+
+    private static async Task WriteSseFrameAsync(HttpResponse response, string data, CancellationToken ct)
+    {
+        await response.WriteAsync($"data: {data}\n\n", ct).ConfigureAwait(false);
+        await response.Body.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private static Task WriteNonStreamingCompletionAsync(
+        HttpContext context,
+        UpstreamResponse upstream,
+        string requestedModel,
+        string resolvedModelId,
+        CancellationToken ct)
+    {
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "application/json; charset=utf-8";
+
+        var messageObj = new JsonObject
+        {
+            ["role"] = "assistant",
+            ["content"] = upstream.Content
+        };
+
+        if (!string.IsNullOrEmpty(upstream.ReasoningContent))
+        {
+            messageObj["reasoning_content"] = upstream.ReasoningContent;
+        }
+
+        if (upstream.ToolCalls is { Count: > 0 })
+        {
+            var tcArray = new JsonArray();
+            foreach (var tc in upstream.ToolCalls)
+            {
+                var tcObj = new JsonObject
+                {
+                    ["id"] = tc.Id,
+                    ["type"] = string.IsNullOrEmpty(tc.Type) ? "function" : tc.Type,
+                    ["function"] = new JsonObject
+                    {
+                        ["name"] = tc.Name,
+                        ["arguments"] = tc.Arguments
+                    }
+                };
+
+                if (!string.IsNullOrEmpty(tc.ThoughtSignature))
+                {
+                    tcObj["extra_content"] = new JsonObject
+                    {
+                        ["google"] = new JsonObject
+                        {
+                            ["thought_signature"] = tc.ThoughtSignature
+                        }
+                    };
+                }
+
+                tcArray.Add(tcObj);
+            }
+            messageObj["tool_calls"] = tcArray;
+        }
+
+        var finishReason = upstream.FinishReason
+            ?? (upstream.ToolCalls is { Count: > 0 } ? "tool_calls" : "stop");
+
+        var root = new JsonObject
+        {
+            ["id"] = string.IsNullOrWhiteSpace(upstream.Id) ? $"chatcmpl-{Guid.NewGuid():N}" : upstream.Id,
+            ["object"] = "chat.completion",
+            ["created"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            ["model"] = IsVirtualModel(requestedModel) ? resolvedModelId : requestedModel,
+            ["choices"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["index"] = 0,
+                    ["message"] = messageObj,
+                    ["finish_reason"] = finishReason
+                }
+            },
+            ["usage"] = new JsonObject
+            {
+                ["prompt_tokens"] = upstream.PromptTokens,
+                ["completion_tokens"] = upstream.CompletionTokens,
+                ["total_tokens"] = upstream.PromptTokens + upstream.CompletionTokens
+            }
+        };
+
+        return context.Response.WriteAsync(root.ToJsonString(), ct);
+    }
+
+    private static bool ContainsVisionContent(ChatRequest request)
+    {
+        foreach (var msg in request.Messages)
+        {
+            if (msg.Content is { ValueKind: JsonValueKind.Array } arr)
+            {
+                foreach (var part in arr.EnumerateArray())
+                {
+                    if (part.ValueKind == JsonValueKind.Object &&
+                        part.TryGetProperty("type", out var typeProp) &&
+                        typeProp.ValueKind == JsonValueKind.String &&
+                        (typeProp.GetString()?.Contains("image", StringComparison.OrdinalIgnoreCase) ?? false))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static int EstimateMinContextTokens(ChatRequest request)
+    {
+        var totalChars = request.Message?.Length ?? 0;
+        foreach (var msg in request.Messages)
+        {
+            if (msg.Content is { } el)
+            {
+                totalChars += el.GetRawText().Length;
+            }
+        }
+        return totalChars / 4;
+    }
+
+    private (double Reliability, double Speed) GetMetrics(string provider, string modelId)
+    {
+        var key = $"{provider}:{modelId}";
+        if (_metrics.TryGetValue(key, out var m))
+        {
+            return (m.Reliability, m.Speed);
+        }
+        return SmartRouter.GetDefaultMetrics(provider, modelId);
+    }
+
+    private void RecordSuccessMetrics(string provider, string modelId, int latencyMs)
+    {
+        var key = $"{provider}:{modelId}";
+        var speedScore = Math.Clamp(1.0 - (latencyMs / 15000.0), 0.1, 1.0);
+        _metrics.AddOrUpdate(
+            key,
+            _ => new ModelMetrics(0.95, speedScore),
+            (_, existing) => new ModelMetrics(
+                existing.Reliability * 0.8 + 0.2,
+                existing.Speed * 0.7 + speedScore * 0.3));
+    }
+
+    private void RecordFailureMetrics(string provider, string modelId)
+    {
+        var key = $"{provider}:{modelId}";
+        _metrics.AddOrUpdate(
+            key,
+            _ => new ModelMetrics(0.4, 0.5),
+            (_, existing) => new ModelMetrics(existing.Reliability * 0.6, existing.Speed));
+    }
+
+    private static void EnsureStreamStarted(
+        HttpContext context,
+        Stopwatch totalSw,
+        long attemptStartMs,
+        ref bool started,
+        ref int ttfbMs)
+    {
+        if (started)
+        {
+            return;
+        }
+        started = true;
+        ttfbMs = (int)(totalSw.ElapsedMilliseconds - attemptStartMs);
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "text/event-stream; charset=utf-8";
+        context.Response.Headers.CacheControl = "no-cache";
+    }
+
+    private sealed record CandidateRoute(ModelRecord Model, CredentialRecord Credential, ILlmProvider Provider);
+    private sealed record StreamDispatchResult(
+        bool StartedClientStream,
+        UpstreamResponse? PreTtfbError,
+        string? FailoverReason,
+        IReadOnlyList<ToolCallInfo>? CollectedToolCalls = null);
+    private sealed record ModelMetrics(double Reliability, double Speed);
+}

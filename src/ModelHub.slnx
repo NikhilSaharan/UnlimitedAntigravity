@@ -1,0 +1,8 @@
+<Solution>
+  <Project>ModelHub.Core\ModelHub.Core.csproj</Project>
+  <Project>ModelHub.Providers\ModelHub.Providers.csproj</Project>
+  <Project>ModelHub.Gateway\ModelHub.Gateway.csproj</Project>
+  <Project>ModelHub.Infrastructure\ModelHub.Infrastructure.csproj</Project>
+  <Project>ModelHub.Antigravity\ModelHub.Antigravity.csproj</Project>
+  <Project>ModelHub.App\ModelHub.App.csproj</Project>
+</Solution>
