@@ -54,7 +54,16 @@ internal sealed partial class App : System.Windows.Application, IDisposable
             "modelhub-.log");
         Log.Logger = LoggingConfig.CreateLogger(logPath);
 
+        ShutdownMode = ShutdownMode.OnExplicitShutdown;
+
         _db = new ModelHubDbContext();
+        if (!AppPasswordGate.EnsureUnlocked(_db))
+        {
+            _isExiting = true;
+            Shutdown();
+            return;
+        }
+
         _db.EnsureLocalApiKey();
 
         var settings = UiManagementEndpoints.ReadSettings(_db, fallbackPort: 3101);

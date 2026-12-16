@@ -34,6 +34,8 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
     ];
 
     private const int MaxFailoverAttempts = 8;
+    private const int PreTtfbAttemptTimeoutMs = 25_000;
+    private const int TotalFailoverBudgetMs = 45_000;
 
     private readonly ModelHubDbContext _db;
     private readonly Dictionary<string, ILlmProvider> _providers;
@@ -92,13 +94,19 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
         ArgumentNullException.ThrowIfNull(request);
 
         var requestedModel = string.IsNullOrWhiteSpace(request.Model) ? "auto" : request.Model.Trim();
+        var isCompaction = IsCompactionRequest(request);
+        var effectiveModel = isCompaction ? "auto:fast" : requestedModel;
         var sessionId = context.Request.Headers["X-Session-Id"].ToString();
         if (string.IsNullOrWhiteSpace(sessionId))
         {
             sessionId = null;
         }
 
-        var candidates = ResolveCandidates(request, requestedModel, sessionId);
+        var candidates = ResolveCandidates(request, effectiveModel, sessionId);
+        if (candidates.Count == 0 && isCompaction)
+        {
+            candidates = ResolveCandidates(request, requestedModel, sessionId);
+        }
 
         if (candidates.Count == 0)
         {
@@ -119,6 +127,11 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
 
         for (int i = 0; i < maxAttempts; i++)
         {
+            if (i > 0 && sw.ElapsedMilliseconds >= TotalFailoverBudgetMs)
+            {
+                break;
+            }
+
             var candidate = candidates[i];
             attempts++;
 
@@ -139,7 +152,26 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
 
             var upstreamRequest = request with { Model = candidate.Model.ModelId };
             var attemptStartMs = sw.ElapsedMilliseconds;
-            var response = await candidate.Provider.SendChatAsync(transientCred, upstreamRequest, ct).ConfigureAwait(false);
+            UpstreamResponse response;
+            using (var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                attemptCts.CancelAfter(PreTtfbAttemptTimeoutMs);
+                try
+                {
+                    response = await candidate.Provider.SendChatAsync(transientCred, upstreamRequest, attemptCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested && attemptCts.IsCancellationRequested)
+                {
+                    response = new UpstreamResponse
+                    {
+                        IsError = true,
+                        StatusCode = StatusCodes.Status408RequestTimeout,
+                        UpstreamError = UpstreamErrorType.TimeoutOrServerError,
+                        ErrorType = nameof(UpstreamErrorType.TimeoutOrServerError),
+                        ErrorMessage = $"Upstream timed out after {PreTtfbAttemptTimeoutMs / 1000}s waiting for response."
+                    };
+                }
+            }
 
             if (!response.IsError)
             {
@@ -792,6 +824,38 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
         return false;
     }
 
+    private static bool IsCompactionRequest(ChatRequest request)
+    {
+        if (request.Tools is { Count: > 0 } || request.Messages.Count == 0)
+        {
+            return false;
+        }
+
+        // Inspect only the leading system message and trailing user message for compaction instructions
+        static bool ContainsCompactionCue(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            return text.Contains("compact", StringComparison.OrdinalIgnoreCase) &&
+                   (text.Contains("conversation", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("summarize", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("summary", StringComparison.OrdinalIgnoreCase)) ||
+                   text.Contains("summarize the conversation", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("conversation history into a concise", StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (request.Messages[0].Content is { } firstEl && ContainsCompactionCue(firstEl.GetRawText()))
+        {
+            return true;
+        }
+
+        var lastMsg = request.Messages[^1];
+        return lastMsg.Content is { } lastEl && ContainsCompactionCue(lastEl.GetRawText());
+    }
+
     private static int EstimateMinContextTokens(ChatRequest request)
     {
         var totalChars = request.Message?.Length ?? 0;
@@ -800,6 +864,13 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
             if (msg.Content is { } el)
             {
                 totalChars += el.GetRawText().Length;
+            }
+        }
+        if (request.Tools is { Count: > 0 })
+        {
+            foreach (var tool in request.Tools)
+            {
+                totalChars += tool.GetRawText().Length;
             }
         }
         return totalChars / 4;
