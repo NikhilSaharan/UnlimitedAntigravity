@@ -20,6 +20,8 @@ public interface IProcessRunner
         IReadOnlyList<string> arguments,
         IReadOnlyDictionary<string, string>? environmentVariables = null,
         CancellationToken ct = default);
+
+    bool StartDetached(string fileName, IReadOnlyList<string> arguments) => false;
 }
 
 /// <summary>
@@ -102,6 +104,27 @@ public sealed class ProcessRunner : IProcessRunner
             TryKillProcessTree(process);
             throw;
         }
+    }
+
+    public bool StartDetached(string fileName, IReadOnlyList<string> arguments)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
+        ArgumentNullException.ThrowIfNull(arguments);
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = fileName,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+
+        foreach (var arg in arguments)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        using var process = Process.Start(psi);
+        return process is not null;
     }
 
     private static async Task<string> ReadBoundedAsync(StreamReader reader, CancellationToken ct)

@@ -122,6 +122,22 @@ internal sealed partial class App : System.Windows.Application, IDisposable
 
         await _gateway.StartAsync().ConfigureAwait(true);
 
+        if (string.Equals(_db.GetSetting("antigravity_connected"), "true", StringComparison.OrdinalIgnoreCase) &&
+            bridge.IsInstalled())
+        {
+            _ = System.Threading.Tasks.Task.Run(async () =>
+            {
+                try
+                {
+                    await bridge.EnsureGatewayRunningAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    Log.Warning(ex, "Failed to auto-start agy-byom gateway on startup.");
+                }
+            });
+        }
+
         _scheduler = new DailyModelRefreshScheduler(discovery);
         _scheduler.Start();
 

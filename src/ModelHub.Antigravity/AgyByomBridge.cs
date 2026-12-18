@@ -4,7 +4,9 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -30,6 +32,7 @@ public sealed class AgyByomBridge
 {
     public const string AutoProviderId = "modelhub-auto";
     public const string PinnedProviderId = "modelhub-pinned";
+    public const int ByomGatewayPort = 24180;
     private const string ApiKeyEnvVar = "MODELHUB_LOCAL_API_KEY";
     private const string LatestReleaseApiUrl = "https://api.github.com/repos/minhdevtry/agy-byom/releases/latest";
     private const long MaxReleaseDownloadBytes = 150 * 1024 * 1024;
@@ -543,6 +546,12 @@ public sealed class AgyByomBridge
             return new AntigravityBridgeResult(false, "sync_failed", syncRes.Message, null, steps);
         }
 
+        // 3b. Ensure agy-byom gateway (127.0.0.1:24180) is running in background on real host
+        if (_runner is ProcessRunner)
+        {
+            steps.Add(await EnsureGatewayRunningAsync(ct).ConfigureAwait(false));
+        }
+
         // 4. Doctor & test-tools diagnostics
         var doctorRes = await RunRedactedStepAsync(
             "doctor",
@@ -671,5 +680,56 @@ public sealed class AgyByomBridge
         return string.IsNullOrEmpty(secretToRedact)
             ? text.Trim()
             : text.Replace(secretToRedact, "[REDACTED]", StringComparison.Ordinal).Trim();
+    }
+
+    /// <summary>
+    /// Ensures the local agy-byom gateway (127.0.0.1:24180) is listening; if not,
+    /// launches `agy-byom serve` in the background and waits until it accepts connections.
+    /// </summary>
+    public async Task<AntigravityBridgeStep> EnsureGatewayRunningAsync(CancellationToken ct = default)
+    {
+        if (await IsGatewayListeningAsync(ct).ConfigureAwait(false))
+        {
+            return new AntigravityBridgeStep("start_byom_gateway", true, $"agy-byom gateway already listening on 127.0.0.1:{ByomGatewayPort}.");
+        }
+
+        try
+        {
+            if (!_runner.StartDetached(_agyByomExecutable, ["serve"]))
+            {
+                return new AntigravityBridgeStep("start_byom_gateway", false, "Failed to launch agy-byom serve.");
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+        {
+            return new AntigravityBridgeStep("start_byom_gateway", false, $"Failed to start agy-byom serve: {ex.Message}");
+        }
+
+        for (var i = 0; i < 24; i++)
+        {
+            await Task.Delay(250, ct).ConfigureAwait(false);
+            if (await IsGatewayListeningAsync(ct).ConfigureAwait(false))
+            {
+                return new AntigravityBridgeStep("start_byom_gateway", true, $"agy-byom gateway started on 127.0.0.1:{ByomGatewayPort}.");
+            }
+        }
+
+        return new AntigravityBridgeStep("start_byom_gateway", false, $"agy-byom gateway did not listen on 127.0.0.1:{ByomGatewayPort} within timeout.");
+    }
+
+    private static async Task<bool> IsGatewayListeningAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var client = new TcpClient();
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(400);
+            await client.ConnectAsync(IPAddress.Loopback, ByomGatewayPort, timeoutCts.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is SocketException or OperationCanceledException)
+        {
+            return false;
+        }
     }
 }
