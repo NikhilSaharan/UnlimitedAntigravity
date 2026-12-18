@@ -280,6 +280,15 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
 
             if (!decision.ShouldRetry)
             {
+                // On virtual auto* routes, a single provider/model 400 (e.g. unsupported tool/param)
+                // should still fail over to other providers/models instead of aborting on Attempt 1.
+                if (IsVirtualModel(requestedModel) &&
+                    i + 1 < maxAttempts &&
+                    response.StatusCode == StatusCodes.Status400BadRequest)
+                {
+                    _db.SetCooldown(candidate.Credential.Id, candidate.Model.ModelId, 60, "bad_request_virtual_failover");
+                    continue;
+                }
                 break;
             }
         }
