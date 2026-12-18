@@ -34,8 +34,8 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
     ];
 
     private const int MaxFailoverAttempts = 8;
-    private const int PreTtfbAttemptTimeoutMs = 25_000;
-    private const int TotalFailoverBudgetMs = 45_000;
+    private const int PreTtfbAttemptTimeoutMs = 15_000;
+    private const int TotalFailoverBudgetMs = 60_000;
 
     private readonly ModelHubDbContext _db;
     private readonly Dictionary<string, ILlmProvider> _providers;
@@ -161,6 +161,21 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
                     response = await candidate.Provider.SendChatAsync(transientCred, upstreamRequest, attemptCts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested && attemptCts.IsCancellationRequested)
+                {
+                    response = new UpstreamResponse
+                    {
+                        IsError = true,
+                        StatusCode = StatusCodes.Status408RequestTimeout,
+                        UpstreamError = UpstreamErrorType.TimeoutOrServerError,
+                        ErrorType = nameof(UpstreamErrorType.TimeoutOrServerError),
+                        ErrorMessage = $"Upstream timed out after {PreTtfbAttemptTimeoutMs / 1000}s waiting for response."
+                    };
+                }
+
+                if (response.IsError &&
+                    response.UpstreamError == UpstreamErrorType.Cancelled &&
+                    !ct.IsCancellationRequested &&
+                    attemptCts.IsCancellationRequested)
                 {
                     response = new UpstreamResponse
                     {
@@ -484,6 +499,9 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
         var responseModel = IsVirtualModel(requestedModel) ? candidate.Model.ModelId : requestedModel;
         var transformer = new StreamingResponseTransformer(request, responseModel, _thoughtSignatures);
 
+        using var preTtfbCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        preTtfbCts.CancelAfter(PreTtfbAttemptTimeoutMs);
+
         try
         {
             using var httpResp = upstream.HttpResponse;
@@ -502,7 +520,7 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
                     FailoverReason: "empty_stream");
             }
 
-            await foreach (var evt in SseParser.ParseAsync(respStream, ct).ConfigureAwait(false))
+            await foreach (var evt in SseParser.ParseAsync(respStream, preTtfbCts.Token).ConfigureAwait(false))
             {
                 if (evt.IsComment)
                 {
@@ -601,6 +619,10 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
                 var outFrames = transformer.ProcessJsonFrame(evt.Data);
                 foreach (var frame in outFrames)
                 {
+                    if (!started)
+                    {
+                        preTtfbCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                    }
                     EnsureStreamStarted(context, totalSw, attemptStartMs, ref started, ref ttfbMs);
                     await WriteSseFrameAsync(context.Response, frame, ct).ConfigureAwait(false);
                 }
@@ -650,6 +672,19 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException) when (!started && !ct.IsCancellationRequested && preTtfbCts.IsCancellationRequested)
+        {
+            return new StreamDispatchResult(
+                false,
+                new UpstreamResponse
+                {
+                    IsError = true,
+                    StatusCode = StatusCodes.Status408RequestTimeout,
+                    UpstreamError = UpstreamErrorType.TimeoutOrServerError,
+                    ErrorMessage = $"Upstream stream did not emit first token within {PreTtfbAttemptTimeoutMs / 1000}s."
+                },
+                "stream_pre_ttfb_timeout");
         }
         catch (Exception ex) when (!started && ex is HttpRequestException or IOException)
         {
