@@ -77,14 +77,15 @@ public sealed class GoogleAiStudioProvider : OpenAiCompatibleProviderBase
                     }
 
                     var cachedSig = ThoughtSignatures.TryGet(tcId, name, args);
-                    if (!string.IsNullOrEmpty(cachedSig))
-                    {
-                        var extraContent = tcObj["extra_content"] as JsonObject ?? new JsonObject();
-                        var googleObj = extraContent["google"] as JsonObject ?? new JsonObject();
-                        googleObj["thought_signature"] = cachedSig;
-                        extraContent["google"] = googleObj;
-                        tcObj["extra_content"] = extraContent;
-                    }
+                    var sigToInject = !string.IsNullOrEmpty(cachedSig)
+                        ? cachedSig
+                        : "skip_thought_signature_validator";
+
+                    var extraContent = tcObj["extra_content"] as JsonObject ?? new JsonObject();
+                    var googleObj = extraContent["google"] as JsonObject ?? new JsonObject();
+                    googleObj["thought_signature"] = sigToInject;
+                    extraContent["google"] = googleObj;
+                    tcObj["extra_content"] = extraContent;
                 }
             }
         }
