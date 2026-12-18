@@ -434,7 +434,24 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
         if (isVirtual && ordered.Count > 1)
         {
             var sticky = _stickySessions.TryResolve(request, sessionId);
-            if (sticky is not null)
+            if (HasRepeatedToolLoop(request))
+            {
+                if (sticky is not null)
+                {
+                    _db.SetCooldown(sticky.CredentialId, sticky.ModelId, 120, "repeated_tool_loop");
+                    var idx = ordered.FindIndex(c =>
+                        string.Equals(c.Provider.Descriptor.Id, sticky.Provider, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(c.Model.ModelId, sticky.ModelId, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(c.Credential.Id, sticky.CredentialId, StringComparison.Ordinal));
+                    if (idx >= 0)
+                    {
+                        var stuck = ordered[idx];
+                        ordered.RemoveAt(idx);
+                        ordered.Add(stuck);
+                    }
+                }
+            }
+            else if (sticky is not null)
             {
                 var idx = ordered.FindIndex(c =>
                     string.Equals(c.Provider.Descriptor.Id, sticky.Provider, StringComparison.OrdinalIgnoreCase) &&
@@ -886,6 +903,40 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
             }
         }
         return false;
+    }
+
+    private static bool HasRepeatedToolLoop(ChatRequest request)
+    {
+        var recentToolNames = new List<string>(3);
+        for (var i = request.Messages.Count - 1; i >= 0 && recentToolNames.Count < 3; i--)
+        {
+            var msg = request.Messages[i];
+            if (!string.Equals(msg.Role, "assistant", StringComparison.OrdinalIgnoreCase) ||
+                msg.ToolCalls is not { Count: > 0 })
+            {
+                continue;
+            }
+
+            var tc0 = msg.ToolCalls[0];
+            string? name = null;
+            if (tc0.ValueKind == JsonValueKind.Object &&
+                tc0.TryGetProperty("function", out var fnEl) &&
+                fnEl.ValueKind == JsonValueKind.Object &&
+                fnEl.TryGetProperty("name", out var nameEl) &&
+                nameEl.ValueKind == JsonValueKind.String)
+            {
+                name = nameEl.GetString();
+            }
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return false;
+            }
+            recentToolNames.Add(name);
+        }
+
+        return recentToolNames.Count == 3 &&
+               string.Equals(recentToolNames[0], recentToolNames[1], StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(recentToolNames[1], recentToolNames[2], StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsCompactionRequest(ChatRequest request)
