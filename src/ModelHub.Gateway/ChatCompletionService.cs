@@ -35,6 +35,7 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
 
     private const int MaxFailoverAttempts = 8;
     private const int PreTtfbAttemptTimeoutMs = 15_000;
+    private const int MidStreamIdleTimeoutMs = 45_000;
     private const int TotalFailoverBudgetMs = 60_000;
 
     private readonly ModelHubDbContext _db;
@@ -531,6 +532,11 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
 
             await foreach (var evt in SseParser.ParseAsync(respStream, preTtfbCts.Token).ConfigureAwait(false))
             {
+                if (started)
+                {
+                    preTtfbCts.CancelAfter(MidStreamIdleTimeoutMs);
+                }
+
                 if (evt.IsComment)
                 {
                     continue;
@@ -630,7 +636,7 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
                 {
                     if (!started)
                     {
-                        preTtfbCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                        preTtfbCts.CancelAfter(MidStreamIdleTimeoutMs);
                     }
                     EnsureStreamStarted(context, totalSw, attemptStartMs, ref started, ref ttfbMs);
                     await WriteSseFrameAsync(context.Response, frame, ct).ConfigureAwait(false);
@@ -681,6 +687,20 @@ public sealed class ChatCompletionService : IDisposable, IAsyncDisposable
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException) when (started && !ct.IsCancellationRequested && preTtfbCts.IsCancellationRequested)
+        {
+            var errFrame = JsonSerializer.Serialize(new
+            {
+                error = new
+                {
+                    message = $"Upstream stream stalled for {MidStreamIdleTimeoutMs / 1000}s with no data.",
+                    type = "upstream_timeout"
+                }
+            });
+            await WriteSseFrameAsync(context.Response, errFrame, ct).ConfigureAwait(false);
+            await WriteSseFrameAsync(context.Response, "[DONE]", ct).ConfigureAwait(false);
+            return new StreamDispatchResult(true, null, "stream_midstream_idle_timeout", transformer.GetCollectedToolCalls());
         }
         catch (OperationCanceledException) when (!started && !ct.IsCancellationRequested && preTtfbCts.IsCancellationRequested)
         {
